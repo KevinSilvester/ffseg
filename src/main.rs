@@ -839,7 +839,7 @@ fn transcode(
     for event in rx {
         match event {
             ProcEvent::Stderr(line) => {
-                eprintln!("{RED}[ERROR ~ {job}]:{RED:#} {line}")
+                pb.println(format!("{GREY}[{job_index}/{jobs_total}]{GREY:#} {RED}[ERROR ~ {job}]:{RED:#} {line}"))
             }
             ProcEvent::Stdout(line) => {
                 // println!("{line}");
@@ -1022,10 +1022,10 @@ fn main() -> anyhow::Result<()> {
         ProgressStyle::default_bar()
             .template(
                 "{prefix}\n\
-                [{bar:100.green/black}] {pos:>3}% [{dim}elapsed={style_reset}{elapsed_precise:.bold} | {dim}eta={style_reset}{eta_precise:.bold}]\n\
+                [{bar:100.green}] {pos:>3}% [{dim}elapsed={style_reset}{elapsed_precise:.bold} | {dim}eta={style_reset}{eta_precise:.bold}]\n\
                 {msg}",
             )?
-            .progress_chars("⣿⣿⣀"),
+            .progress_chars("⣿⣀"),
     );
 
     let len = jobs.len();
@@ -1043,10 +1043,10 @@ fn main() -> anyhow::Result<()> {
         let index = idx + 1;
 
         if matches!(jobs[idx].status(), TranscodeJobStatus::Done) {
-            println!(
+            pb.println(format!(
                 "{GREY}[{index}/{len}]{GREY:#} {BLUE}[SKIP ~ {}]:{BLUE:#} Job Skipped",
                 jobs[idx],
-            );
+            ));
             idx += 1;
             continue;
         }
@@ -1067,16 +1067,16 @@ fn main() -> anyhow::Result<()> {
         // }
 
         if attempts > MAX_ATTEMPTS {
-            eprintln!(
+            pb.println(format!(
                 "{GREY}[{index}/{len}]{GREY:#} {RED}[ERROR ~ {}]:{RED:#} Max attempts reached",
                 jobs[idx]
-            );
+            ));
             break;
         } else if attempts > 1 {
-            println!(
+            pb.println(format!(
                 "{GREY}[{index}/{len}]{GREY:#} {AMBER}[RETRYING ~ {}]:{AMBER:#} Attempt #{attempts}",
                 jobs[idx]
-            );
+            ));
         }
 
         pb.reset();
@@ -1084,19 +1084,19 @@ fn main() -> anyhow::Result<()> {
         match transcode(&settings, index, len, &jobs[idx], &pb, &media_info) {
             Ok(()) => {
                 jobs[idx].set_status(TranscodeJobStatus::Done);
-                println!(
+                pb.println(format!(
                     "{GREY}[{index}/{len}]{GREY:#} {GREEN}[DONE ~ {}]:{GREEN:#} Job Complete in {BLUE}{}{BLUE:#}",
                     jobs[idx],
                     HumanDuration(pb.elapsed())
-                );
+                ));
                 err = false;
             }
             Err(_) => {
                 jobs[idx].set_status(TranscodeJobStatus::Error);
-                println!(
+                pb.println(format!(
                     "{GREY}[{index}/{len}]{GREY:#} {RED}[ERROR ~ {}]:{RED:#} Job Failed",
                     jobs[idx],
-                );
+                ));
                 err = true;
             }
         }
