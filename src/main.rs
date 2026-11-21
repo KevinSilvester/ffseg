@@ -898,7 +898,7 @@ fn new_transcode(
     args: Args,
     temp_dir: &Path,
 ) -> anyhow::Result<(TranscodeSettings, Vec<TranscodeJob>, MediaInfo)> {
-    let config = load_config(&PathBuf::from("./config2.yml"))?;
+    let config = load_config(&args.config)?;
 
     let ffmpeg = match args.ffmpeg {
         Some(f) => f,
