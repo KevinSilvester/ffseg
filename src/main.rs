@@ -392,6 +392,7 @@ struct MediaInfoStreams {
     // #[serde(deserialize_with = "deserialize_disposition")]
     // disposition: StreamDisposition,
     disposition: MediaInfoStreamsDisp,
+    #[serde(default)]
     tags: std::collections::BTreeMap<String, String>,
 }
 
@@ -414,6 +415,7 @@ struct MediaInfoFormat {
     #[serde(deserialize_with = "deserialize_string_or_number")]
     bit_rate: u64,
     probe_score: u8,
+    #[serde(default)]
     tags: std::collections::BTreeMap<String, String>,
 }
 
