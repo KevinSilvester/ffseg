@@ -152,17 +152,27 @@ bitflags::bitflags! {
 
         #[bitflags(flag_name = "attached_pic")]
         const ATTACHED_PIC = 1 << Self::ATTACHED_PIC_SHIFT;
+
+        #[bitflags(flag_name = "dub")]
+        const DUB = 1 << Self::DUB_SHIFT;
+
+        #[bitflags(flag_name = "forced")]
+        const FORCED = 1 << Self::FORCED_SHIFT;
     }
 }
 
 impl StreamDisposition {
     const DEFAULT_SHIFT: u8 = 0;
     const ATTACHED_PIC_SHIFT: u8 = 1;
+    const DUB_SHIFT: u8 = 2;
+    const FORCED_SHIFT: u8 = 3;
 
     fn from_ffprobe(val: &MediaInfoStreamsDisp) -> Self {
         let mut bits = 0;
         bits |= val.default << Self::DEFAULT_SHIFT;
         bits |= val.attached_pic << Self::ATTACHED_PIC_SHIFT;
+        bits |= val.dub << Self::DUB_SHIFT;
+        bits |= val.forced << Self::FORCED_SHIFT;
         Self::from_bits_retain(bits)
     }
 }
@@ -393,6 +403,8 @@ struct MediaInfoStreams {
 struct MediaInfoStreamsDisp {
     default: u8,
     attached_pic: u8,
+    dub: u8,
+    forced: u8,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -424,10 +436,11 @@ fn probe_file(ffprobe: &str, path: &str) -> anyhow::Result<MediaInfo> {
     let output = Command::new(ffprobe).args([
         "-v", "error",
         "-show_entries",
-        "stream_tags:stream=index,codec_type,codec_name,avg_frame_rate,r_frame_rate:stream_disposition=default,attached_pic:format=duration,probe_score,bit_rate,size,nb_streams,format_name:format_tags",
+        "stream_tags:stream=index,codec_type,codec_name,avg_frame_rate,r_frame_rate:stream_disposition=default,attached_pic,dub,forced:format=duration,probe_score,bit_rate,size,nb_streams,format_name:format_tags",
         "-of", "json",
         path,
     ]).output()?;
+    println!("{}", String::from_utf8(output.stdout.clone()).unwrap());
     let value: MediaInfo = serde_json::from_slice(&output.stdout)?;
 
     Ok(value)
@@ -624,89 +637,112 @@ fn create_jobs(
         })
     }
 
-    if let Some(profile) = &settings.video {
-        let steps = media.format.duration as usize / settings.segment_length;
-        let end = settings.segment_length * steps;
+    if let Some(video_settings) = &settings.video {
+        if &video_settings.codec == "copy" {
+            let stream_maps = video_streams
+                .iter()
+                .map(|s| format!("-map 0:{s}"))
+                .collect::<Vec<String>>()
+                .join(" ");
 
-        let segment_length = seconds_to_ts(settings.segment_length);
-
-        let options = profile
-            .options
-            .join(" ")
-            .replace("{input.name}", &input.name)
-            .replace("{input.name_full}", &input.name_full)
-            .replace("{input.path}", &input.path);
-        let filters = profile
-            .filters
-            .join(":")
-            .replace("{input.name}", &input.name)
-            .replace("{input.name_full}", &input.name_full)
-            .replace("{input.path}", &input.path);
-        let filters = if filters.is_empty() {
-            "".into()
-        } else {
-            format!("-vf '{filters}'")
-        };
-
-        let stream_maps = video_streams
-            .iter()
-            .map(|s| format!("-map 0:{s}"))
-            .collect::<Vec<String>>()
-            .join(" ");
-
-        ffconcat.push("ffconcat version 1.0".into());
-
-        for (i, ts) in (0..=media.format.duration as i32)
-            .step_by(settings.segment_length)
-            .enumerate()
-        {
-            let start = seconds_to_ts(ts as usize);
-            let file = tmp_path.join(format!("segment_{:03}.tmp.mkv", i));
-            let ffmpeg_args = if ts as usize == end {
-                format!(
-                    "-ss {} -loglevel error -y -i '{}' {} -an -sn -dn -c:v {} {} {} -progress pipe:1 -stats_period 0.1 -nostats '{}'",
-                    start.clone(),
-                    input.path,
-                    stream_maps,
-                    profile.codec,
-                    options,
-                    filters,
-                    file.display()
-                )
-            } else {
-                format!(
-                    "-ss {} -loglevel error -y -i '{}' -t {} {} -an -sn -dn -c:v {} {} {} -progress pipe:1 -stats_period 0.1 -nostats '{}'",
-                    start.clone(),
-                    input.path,
-                    segment_length,
-                    stream_maps,
-                    profile.codec,
-                    options,
-                    filters,
-                    file.display()
-                )
-            };
-
-            ffconcat.push(format!("file '{}'", file.display()));
+            let ffmpeg_args = format!(
+                "-loglevel error -y -i '{}' {} -an -sn -dn -c:v copy -progress pipe:1 -stats_period 0.1 -nostats '{}'",
+                input.path,
+                stream_maps,
+                tmp_path.join("video.mkv").display()
+            );
 
             jobs.push(TranscodeJob::Video {
-                index: i,
-                ts_start: start,
+                index: 0,
+                ts_start: "N/A".into(),
                 ffmpeg_args,
-                output: file.into_string().unwrap(),
+                output: tmp_path.join("video.mkv").into_string().unwrap(),
+                status: TranscodeJobStatus::Pending,
+            });
+        } else {
+            let steps = media.format.duration as usize / settings.segment_length;
+            let end = settings.segment_length * steps;
+
+            let segment_length = seconds_to_ts(settings.segment_length);
+
+            let options = video_settings
+                .options
+                .join(" ")
+                .replace("{input.name}", &input.name)
+                .replace("{input.name_full}", &input.name_full)
+                .replace("{input.path}", &input.path);
+            let filters = video_settings
+                .filters
+                .join(":")
+                .replace("{input.name}", &input.name)
+                .replace("{input.name_full}", &input.name_full)
+                .replace("{input.path}", &input.path);
+            let filters = if filters.is_empty() {
+                "".into()
+            } else {
+                format!("-vf '{filters}'")
+            };
+
+            let stream_maps = video_streams
+                .iter()
+                .map(|s| format!("-map 0:{s}"))
+                .collect::<Vec<String>>()
+                .join(" ");
+
+            ffconcat.push("ffconcat version 1.0".into());
+
+            for (i, ts) in (0..=media.format.duration as i32)
+                .step_by(settings.segment_length)
+                .enumerate()
+            {
+                let start = seconds_to_ts(ts as usize);
+                let file = tmp_path.join(format!("segment_{:03}.tmp.mkv", i));
+                let ffmpeg_args = if ts as usize == end {
+                    format!(
+                        "-ss {} -loglevel error -y -i '{}' {} -an -sn -dn -c:v {} {} {} -progress pipe:1 -stats_period 0.1 -nostats '{}'",
+                        start.clone(),
+                        input.path,
+                        stream_maps,
+                        video_settings.codec,
+                        options,
+                        filters,
+                        file.display()
+                    )
+                } else {
+                    format!(
+                        "-ss {} -loglevel error -y -i '{}' -t {} {} -an -sn -dn -c:v {} {} {} -progress pipe:1 -stats_period 0.1 -nostats '{}'",
+                        start.clone(),
+                        input.path,
+                        segment_length,
+                        stream_maps,
+                        video_settings.codec,
+                        options,
+                        filters,
+                        file.display()
+                    )
+                };
+
+                ffconcat.push(format!("file '{}'", file.display()));
+
+                jobs.push(TranscodeJob::Video {
+                    index: i,
+                    ts_start: start,
+                    ffmpeg_args,
+                    output: file.into_string().unwrap(),
+                    status: TranscodeJobStatus::Pending,
+                });
+            }
+
+            jobs.push(TranscodeJob::Concat {
+                ffmpeg_args: format!(
+                    "-loglevel error -f concat -safe 0 -y -i '{}' -map 0:v:0 -c:v copy -progress pipe:1 -stats_period 0.1 -nostats '{}'",
+                    tmp_path.join("segments.ffconcat").display(),
+                    tmp_path.join("video.mkv").display()
+                ),
+                output: tmp_path.join("video.mkv").into_string().unwrap(),
                 status: TranscodeJobStatus::Pending,
             });
         }
-
-        jobs.push(TranscodeJob::Concat {
-            ffmpeg_args: format!(
-                "-loglevel error -f concat -safe 0 -y -i '{}' -map 0:v:0 -c:v copy -progress pipe:1 -stats_period 0.1 -nostats '{}'",
-                tmp_path.join("segments.ffconcat").display(),
-                tmp_path.join("video.mkv").display()
-            ),
-            output: tmp_path.join("video.mkv").into_string().unwrap(),
-            status: TranscodeJobStatus::Pending,
-        })
     }
 
     let output = input.parent.join(
@@ -715,7 +751,7 @@ fn create_jobs(
             .replace("{input.name}", &input.name)
             .replace("{input.name_full}", &input.name_full),
     );
-    let mut mux_args = vec![format!("-loglevel error -y -i '{}'", input.path)];
+    let mut mux_args = vec!["-loglevel error -y".into()];
 
     if !video_streams.is_empty() {
         mux_args.push(format!("-i '{}'", tmp_path.join("video.mkv").display()))
@@ -724,19 +760,21 @@ fn create_jobs(
         mux_args.push(format!("-i '{}'", tmp_path.join("audio.mka").display()))
     }
 
-    // TODO:make attachments optional
-    mux_args.push("-map 0:t?".into());
+    mux_args.push(format!("-i '{}'", input.path));
 
-    if !subtitle_streams.is_empty() {
-        for stream in &subtitle_streams {
-            mux_args.push(format!("-map 0:{}", stream))
-        }
-    }
+    // TODO:make attachments optional
+    mux_args.push("-map 2:t?".into());
+
     if !video_streams.is_empty() {
-        mux_args.push("-map 1:v".into())
+        mux_args.push("-map 0:v".into())
     }
     if !audio_streams.is_empty() {
-        mux_args.push("-map 2:a".into())
+        mux_args.push("-map 1:a".into())
+    }
+    if !subtitle_streams.is_empty() {
+        for stream in &subtitle_streams {
+            mux_args.push(format!("-map 2:{}", stream))
+        }
     }
 
     mux_args.push(format!(
@@ -838,9 +876,9 @@ fn transcode(
     ));
     for event in rx {
         match event {
-            ProcEvent::Stderr(line) => {
-                pb.println(format!("{GREY}[{job_index}/{jobs_total}]{GREY:#} {RED}[ERROR ~ {job}]:{RED:#} {line}"))
-            }
+            ProcEvent::Stderr(line) => pb.println(format!(
+                "{GREY}[{job_index}/{jobs_total}]{GREY:#} {RED}[ERROR ~ {job}]:{RED:#} {line}"
+            )),
             ProcEvent::Stdout(line) => {
                 // println!("{line}");
                 let Some((key, value)) = line.split_once('=') else {
