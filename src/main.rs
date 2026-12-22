@@ -1,17 +1,13 @@
-use std::{
-    collections::HashMap,
-    io::{BufRead, BufReader},
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-    str::FromStr,
-    sync::mpsc,
-};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::str::FromStr;
+use std::sync::mpsc;
 
 use anyhow::{Context, anyhow, bail};
-use clap::{
-    Parser,
-    builder::styling::{Color, Effects, RgbColor, Style},
-};
+use clap::Parser;
+use clap::builder::styling::{Color, Effects, RgbColor, Style};
 use indicatif::{HumanBytes, HumanDuration, MultiProgress, ProgressBar, ProgressStyle};
 use path_absolutize::*;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -440,7 +436,6 @@ fn probe_file(ffprobe: &str, path: &str) -> anyhow::Result<MediaInfo> {
         "-of", "json",
         path,
     ]).output()?;
-    println!("{}", String::from_utf8(output.stdout.clone()).unwrap());
     let value: MediaInfo = serde_json::from_slice(&output.stdout)?;
 
     Ok(value)
@@ -808,6 +803,10 @@ struct ProgressStats {
     pub out_time: String,
     pub progress: String,
 }
+fn report_osc_progress(state: u8, percent: u8) {
+    print!("\x1b]9;4;{};{}\x1b\\", state, percent);
+    let _ = std::io::stdout().flush();
+}
 
 fn transcode(
     settings: &TranscodeSettings,
@@ -903,6 +902,7 @@ fn transcode(
                     let current_time = out_time_us as f32 / 1_000_000.0;
                     let percentage = (current_time / duration * 100.0).clamp(0.0, 100.0);
                     pb.set_position(percentage as u64);
+                    report_osc_progress(1, percentage as u8);
                 }
                 let total_size = stats.total_size.parse::<u64>().unwrap_or(0);
                 let msg = format!(
@@ -1119,6 +1119,7 @@ fn main() -> anyhow::Result<()> {
 
         pb.reset();
 
+        report_osc_progress(1, 0);
         match transcode(&settings, index, len, &jobs[idx], &pb, &media_info) {
             Ok(()) => {
                 jobs[idx].set_status(TranscodeJobStatus::Done);
@@ -1127,6 +1128,7 @@ fn main() -> anyhow::Result<()> {
                     jobs[idx],
                     HumanDuration(pb.elapsed())
                 ));
+                report_osc_progress(1, 100);
                 err = false;
             }
             Err(_) => {
@@ -1135,9 +1137,11 @@ fn main() -> anyhow::Result<()> {
                     "{GREY}[{index}/{len}]{GREY:#} {RED}[ERROR ~ {}]:{RED:#} Job Failed",
                     jobs[idx],
                 ));
+                report_osc_progress(2, 100);
                 err = true;
             }
         }
+        report_osc_progress(0, 0);
 
         std::fs::write(
             temp_dir.join("jobs.json"),
