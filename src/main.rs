@@ -119,6 +119,8 @@ struct Profile {
     audio: Option<ProfileStream>,
     video: Option<ProfileStream>,
     subtitles: Option<ProfileStream>,
+    copy_cover: bool,
+    copy_attachments: bool,
     output: String,
     input_args: Vec<String>,
     output_args: Vec<String>,
@@ -132,6 +134,8 @@ impl Default for Profile {
             audio: None,
             video: None,
             subtitles: None,
+            copy_cover: true,
+            copy_attachments: true,
             output: "{input.name}-transcode.mkv".into(),
             input_args: vec![],
             output_args: vec![],
@@ -207,6 +211,8 @@ struct TranscodeSettings {
     audio: Option<ProfileStream>,
     video: Option<ProfileStream>,
     subtitles: Option<ProfileStream>,
+    copy_cover: bool,
+    copy_attachments: bool,
     output: String,
     input_args: Vec<String>,
     output_args: Vec<String>,
@@ -222,6 +228,8 @@ impl TranscodeSettings {
             audio: profile.audio,
             video: profile.video,
             subtitles: profile.subtitles,
+            copy_cover: profile.copy_cover,
+            copy_attachments: profile.copy_attachments,
             output: profile.output,
             input_args: profile.input_args,
             output_args: profile.output_args,
@@ -231,6 +239,12 @@ impl TranscodeSettings {
 
 #[derive(Debug, Serialize, Deserialize)]
 enum TranscodeJob {
+    Cover {
+        stream: usize,
+        ffmpeg_args: String,
+        output: String,
+        status: TranscodeJobStatus,
+    },
     Audio {
         streams: Vec<usize>,
         ffmpeg_args: String,
@@ -262,6 +276,7 @@ impl std::fmt::Display for TranscodeJob {
             TranscodeJob::Mux { .. } => write!(f, "MUX"),
             TranscodeJob::Audio { .. } => write!(f, "AUDIO"),
             TranscodeJob::Concat { .. } => write!(f, "CONCAT"),
+            TranscodeJob::Cover { .. } => write!(f, "COVER"),
             TranscodeJob::Video { index, .. } => write!(f, "VIDEO - #{index}"),
         }
     }
@@ -273,6 +288,7 @@ impl TranscodeJob {
             TranscodeJob::Mux { ref mut status, .. }
             | TranscodeJob::Audio { ref mut status, .. }
             | TranscodeJob::Concat { ref mut status, .. }
+            | TranscodeJob::Cover { ref mut status, .. }
             | TranscodeJob::Video { ref mut status, .. } => *status = status_new,
         }
     }
@@ -282,6 +298,7 @@ impl TranscodeJob {
             TranscodeJob::Mux { ref status, .. }
             | TranscodeJob::Audio { ref status, .. }
             | TranscodeJob::Concat { ref status, .. }
+            | TranscodeJob::Cover { ref status, .. }
             | TranscodeJob::Video { ref status, .. } => status,
         }
     }
@@ -291,6 +308,7 @@ impl TranscodeJob {
             TranscodeJob::Mux { ref output, .. }
             | TranscodeJob::Audio { ref output, .. }
             | TranscodeJob::Concat { ref output, .. }
+            | TranscodeJob::Cover { ref output, .. }
             | TranscodeJob::Video { ref output, .. } => output,
         }
     }
@@ -304,6 +322,9 @@ impl TranscodeJob {
                 ref ffmpeg_args, ..
             }
             | TranscodeJob::Concat {
+                ref ffmpeg_args, ..
+            }
+            | TranscodeJob::Cover {
                 ref ffmpeg_args, ..
             }
             | TranscodeJob::Video {
@@ -516,15 +537,21 @@ impl<'a> Input<'a> {
 fn filter_streams(
     settings: &TranscodeSettings,
     media: &MediaInfo,
-) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+) -> (Vec<usize>, Vec<usize>, Vec<usize>, Option<usize>) {
+    // TODO: IDEA:
+    // change these to Vec<(usize, StreamDisposition)>
     let mut video_streams: Vec<usize> = vec![];
     let mut audio_streams: Vec<usize> = vec![];
     let mut subtitle_streams: Vec<usize> = vec![];
+    let mut cover: Option<usize> = None;
 
     for stream in media.streams.iter() {
         // TODO: make branch for attachments
         match stream.codec_type.as_str() {
-            "video" => {
+            "video" if settings.copy_cover && stream.disposition.attached_pic == 1 => {
+                cover = Some(stream.index);
+            }
+            "video" if stream.disposition.attached_pic == 0 => {
                 if let Some(settings) = &settings.video {
                     let formats = &settings.formats;
                     let formats = formats.is_empty() || formats.contains(&stream.codec_name);
@@ -571,7 +598,7 @@ fn filter_streams(
         }
     }
 
-    (video_streams, audio_streams, subtitle_streams)
+    (video_streams, audio_streams, subtitle_streams, cover)
 }
 
 fn seconds_to_ts(ts: usize) -> String {
@@ -585,22 +612,38 @@ fn create_jobs(
     input: &Input,
     settings: &TranscodeSettings,
     media: &MediaInfo,
-    streams: (Vec<usize>, Vec<usize>, Vec<usize>),
+    streams: (Vec<usize>, Vec<usize>, Vec<usize>, Option<usize>),
 ) -> (Vec<TranscodeJob>, Vec<String>) {
-    let (video_streams, audio_streams, subtitle_streams) = streams;
+    let (video_streams, audio_streams, subtitle_streams, cover) = streams;
 
     let mut jobs: Vec<TranscodeJob> = vec![];
     let mut ffconcat: Vec<String> = vec![];
     let tmp_path = PathBuf::from(&format!("{}~ffseg-transcode-tmp", input.path));
 
-    if let Some(profile) = &settings.audio {
-        let options = profile
+    if let Some(cover) = cover {
+        let output = tmp_path.join("cover.jpg");
+        let ffmpeg_args = format!(
+            "-loglevel error -y -i '{}' -map 0:{} -frames:v 1 -c:v mjpeg -q:v 2 -progress pipe:1 -stats_period 0.1 '{}'",
+            input.path,
+            cover,
+            output.display()
+        );
+        jobs.push(TranscodeJob::Cover {
+            stream: cover,
+            ffmpeg_args,
+            output: output.into_string().unwrap(),
+            status: TranscodeJobStatus::Pending,
+        })
+    }
+
+    if let Some(audio_settings) = &settings.audio {
+        let options = audio_settings
             .options
             .join(" ")
             .replace("{input.name}", &input.name)
             .replace("{input.name_full}", &input.name_full)
             .replace("{input.path}", &input.path);
-        let filters = profile
+        let filters = audio_settings
             .filters
             .join(":")
             .replace("{input.name}", &input.name)
@@ -620,7 +663,7 @@ fn create_jobs(
 
         ffmpeg_args.push(format!(
             "-c:a {} {} {} -progress pipe:1 -stats_period 0.1 '{}'",
-            profile.codec,
+            audio_settings.codec,
             options,
             filters,
             tmp_path.join("audio.mka").display()
@@ -748,34 +791,52 @@ fn create_jobs(
             .replace("{input.name}", &input.name)
             .replace("{input.name_full}", &input.name_full),
     );
+    let (mut i_id_video, mut i_id_audio, mut i_id_cover) = (0, 0, 0);
     let mut mux_args = vec!["-loglevel error -y".into()];
-
-    if !video_streams.is_empty() {
-        mux_args.push(format!("-i '{}'", tmp_path.join("video.mkv").display()))
-    }
-    if !audio_streams.is_empty() {
-        mux_args.push(format!("-i '{}'", tmp_path.join("audio.mka").display()))
-    }
 
     mux_args.push(format!("-i '{}'", input.path));
 
-    // TODO:make attachments optional
-    mux_args.push("-map 2:t?".into());
-
     if !video_streams.is_empty() {
-        mux_args.push("-map 0:v".into())
+        mux_args.push(format!("-i '{}'", tmp_path.join("video.mkv").display()));
+        i_id_video = 1;
     }
     if !audio_streams.is_empty() {
-        mux_args.push("-map 1:a".into())
+        mux_args.push(format!("-i '{}'", tmp_path.join("audio.mka").display()));
+        i_id_audio = i_id_video + 1;
+    }
+    if cover.is_some() {
+        mux_args.push(format!("-i '{}'", tmp_path.join("cover.jpg").display()));
+        i_id_cover = i_id_video.max(i_id_audio) + 1;
+    }
+
+    if settings.copy_attachments {
+        mux_args.push("-map 0:t?".into());
+    }
+
+    if !video_streams.is_empty() {
+        mux_args.push(format!("-map {i_id_video}:v"))
+    }
+    if !audio_streams.is_empty() {
+        mux_args.push(format!("-map {i_id_audio}:a"))
     }
     if !subtitle_streams.is_empty() {
         for stream in &subtitle_streams {
-            mux_args.push(format!("-map 2:{}", stream))
+            mux_args.push(format!("-map 0:{}", stream))
+        }
+    }
+    if cover.is_some() {
+        if output.extension().unwrap() == "mkv" {
+            mux_args.push(format!(
+                "-attach '{}' -metadata:s:t mimetype=image/jpeg -metadata:s:t filename=cover.jpg",
+                tmp_path.join("cover.jpg").display()
+            ));
+        } else {
+            mux_args.push(format!("-map {i_id_cover}:v -disposition:v:1 attached_pic"))
         }
     }
 
     mux_args.push(format!(
-        "-map_chapters 0 -c copy -progress pipe:1 -stats_period 0.1 -nostats '{}'",
+        "-map_chapters 0 -map_metadata 0 -c copy -progress pipe:1 -stats_period 0.1 -nostats '{}'",
         output.display()
     ));
 
